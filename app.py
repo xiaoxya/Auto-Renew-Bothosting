@@ -302,6 +302,11 @@ def format_countdown(countdown_str: str) -> str:
     except:
         return countdown_str
 
+def extract_renew_countdown(text: str):
+    match = re.search(r"(?:Renew in|Renewal cooldown|续期|续费).*?(\d{1,2}:\d{2}:\d{2})|"
+                      r"(\d{1,2}:\d{2}:\d{2})\s*后\s*可?\s*(?:续期|续费)", text, re.I)
+    return (match.group(1) or match.group(2)) if match else None
+
 # 支持账单页常见的英文和数字日期，统一为 YYYY/MM/DD。
 DATE_RE = (r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
            r"\d{4}年\s*\d{1,2}月\s*\d{1,2}日?|"
@@ -527,9 +532,9 @@ def main():
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
                     # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown|续期|续费).*?(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                    if match:
-                        countdown_text = match.group(1)
+                    countdown = extract_renew_countdown(button_text)
+                    if countdown:
+                        countdown_text = countdown
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
                     elif re.search(r"Renew|续期|续费", button_text, re.I) and sb.is_element_enabled(selector):
@@ -597,9 +602,8 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = wait_for_expiry(sb)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in|续期|续费).*?(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
-            if new_match:
-                new_countdown = new_match.group(1)
+            new_countdown = extract_renew_countdown(new_page_text)
+            if new_countdown:
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
                 if new_expiry:
                     print(f"📅 新的到期日期: {new_expiry}")
