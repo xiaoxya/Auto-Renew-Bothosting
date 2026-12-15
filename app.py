@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 
 import os, re, sys, time, random, requests, subprocess,ctypes
+from datetime import datetime
+from html.parser import HTMLParser
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -300,45 +302,93 @@ def format_countdown(countdown_str: str) -> str:
     except:
         return countdown_str
 
-# 归一化日期为 YYYY/MM/DD
+# 支持账单页常见的英文和数字日期，统一为 YYYY/MM/DD。
+DATE_RE = (r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+           r"\d{1,2}[-/]\d{1,2}[-/]\d{4}|"
+           r"\d{1,2}\s+[A-Za-z]{3,9}\s*,?\s*\d{4}|"
+           r"[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?\s*,?\s*\d{4})")
+EXPIRY_LABEL_RE = r"(?:expires?|expir(?:y|ation)(?:\s+date)?|到期(?:日期|时间)?)"
+
 def normalize_date(date_str: str) -> str:
-    parts = date_str.split('/')
-    if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
-            return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
-            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
-    return date_str
-
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
-
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
-def extract_expiry_date(page_source: str) -> str:
-    patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
-    ]
-    
-    for pattern in patterns:
-        match = re.search(pattern, page_source)
-        if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
-            return normalize_date(match.group(1))
-            
-    return None
-
-# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
-def get_expiry_from_dom(sb) -> str:
-    for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
+    value = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", date_str, flags=re.I)
+    value = re.sub(r"\s+", " ", value.replace(",", "")).strip()
+    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y",
+                "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"):
         try:
-            if sb.is_element_present(selector):
-                match = re.search(DATE_RE, sb.get_text(selector))
-                if match:
-                    return normalize_date(match.group(1))
-        except Exception:
-            pass
+            return datetime.strptime(value, fmt).strftime("%Y/%m/%d")
+        except ValueError:
+            continue
     return None
+
+class _PageText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+        elif not self.hidden:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+        elif not self.hidden:
+            self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+def extract_expiry_date(page_source: str) -> str:
+    parser = _PageText()
+    parser.feed(page_source)
+    text = re.sub(r"\s+", " ", " ".join(parser.parts))
+    # 仅匹配到期标签附近的日期，避免将账单或版权日期误判为到期日。
+    pattern = EXPIRY_LABEL_RE + r"\s*(?:on|at|:|：|-)?\s*" + DATE_RE
+    for match in re.finditer(pattern, text, re.I):
+        date = normalize_date(match.group(1))
+        if date:
+            return date
+    return None
+
+# 检查所有元数据元素，优先选择带到期标签的内容。
+def get_expiry_from_dom(sb) -> str:
+    entries = js(sb, """
+        return Array.from(document.querySelectorAll('[class*="st-meta"]'))
+            .map(function (el) { return el.innerText || el.textContent || ''; });
+    """, [])
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        date = extract_expiry_date(entry)
+        if date:
+            return date
+    # 只有一个元数据日期时才使用无标签兜底，避免多项数据时选错。
+    dates = set()
+    for entry in entries:
+        for match in re.finditer(DATE_RE, entry, re.I):
+            date = normalize_date(match.group(1))
+            if date:
+                dates.add(date)
+    if len(dates) == 1:
+        return dates.pop()
+    return None
+
+def wait_for_expiry(sb, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        date = get_expiry_from_dom(sb)
+        if not date:
+            try:
+                date = extract_expiry_date(sb.get_page_text())
+            except Exception:
+                pass
+        if date or time.monotonic() >= deadline:
+            return date
+        time.sleep(1)
 
 # 主流程
 def main():
@@ -421,11 +471,7 @@ def main():
 
         # 提取当前到期日期
         sb.sleep(3)
-        try:
-            page_source = sb.get_page_text() + "\n" + sb.get_page_source()
-        except Exception:
-            page_source = sb.get_page_source()
-        current_expiry = get_expiry_from_dom(sb) or extract_expiry_date(page_source)
+        current_expiry = wait_for_expiry(sb)
         if current_expiry:
             print(f"📅 当前到期日期: {current_expiry}")
         else:
@@ -514,7 +560,7 @@ def main():
                 new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
             except Exception:
                 new_page_text = sb.get_page_source()
-            new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
+            new_expiry = wait_for_expiry(sb)
             new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
