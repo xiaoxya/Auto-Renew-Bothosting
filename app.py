@@ -304,6 +304,7 @@ def format_countdown(countdown_str: str) -> str:
 
 # 支持账单页常见的英文和数字日期，统一为 YYYY/MM/DD。
 DATE_RE = (r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+           r"\d{4}年\s*\d{1,2}月\s*\d{1,2}日?|"
            r"\d{1,2}[-/]\d{1,2}[-/]\d{4}|"
            r"\d{1,2}\s+[A-Za-z]{3,9}\s*,?\s*\d{4}|"
            r"[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?\s*,?\s*\d{4})")
@@ -312,6 +313,9 @@ EXPIRY_LABEL_RE = r"(?:expires?|expir(?:y|ation)(?:\s+date)?|到期(?:日期|时
 def normalize_date(date_str: str) -> str:
     value = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", date_str, flags=re.I)
     value = re.sub(r"\s+", " ", value.replace(",", "")).strip()
+    value = re.sub(r"\s+", "", value) if "年" in value else value
+    if "年" in value:
+        value = value.replace("年", "/").replace("月", "/").replace("日", "")
     for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y",
                 "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"):
         try:
@@ -392,7 +396,7 @@ def wait_for_expiry(sb, timeout=15):
 
 def diagnose_billing_page(sb):
     # 只输出结构和固定关键词，不记录账单文本、账号、URL 参数或页面源码。
-    info = js(sb, """
+    info = js(sb, r"""
         var body = document.body;
         var text = body ? (body.innerText || '') : '';
         var terms = ['Renew', 'Renewal', 'Expires', 'Expiry', 'Expiration',
@@ -407,6 +411,11 @@ def diagnose_billing_page(sb):
             meta: document.querySelectorAll('[class*="st-meta"]').length,
             iframes: document.querySelectorAll('iframe').length,
             dateElements: document.querySelectorAll('time, [datetime]').length,
+            dates: (text.match(/\b\d{4}[-/.年]\s*\d{1,2}[-/.月]\s*\d{1,2}日?|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g) || []).slice(0, 8),
+            renewButtons: Array.from(document.querySelectorAll('button, [role="button"]'))
+                .map(function(el) { return el.innerText || ''; })
+                .filter(function(s) { return /续期|续费|renew/i.test(s); })
+                .map(function(s) { return s.replace(/[^续期续费冷却可后时分秒余剩\d:\s]/g, '').trim().slice(0, 60); }),
             terms: terms.filter(function(term) { return lower.includes(term.toLowerCase()); })
         };
     """, None)
@@ -508,6 +517,8 @@ def main():
         possible_selectors = [
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
+            'button:contains("续期")',
+            'button:contains("续费")',
             '[class*="btn btn-primary btn-sm"]',
         ]
 
@@ -516,12 +527,12 @@ def main():
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
                     # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                    match = re.search(r"(?:Renew in|Renewal cooldown|续期|续费).*?(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif re.search(r"Renew|续期|续费", button_text, re.I) and sb.is_element_enabled(selector):
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
@@ -586,7 +597,7 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = wait_for_expiry(sb)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in|续期|续费).*?(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
