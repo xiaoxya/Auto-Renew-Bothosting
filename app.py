@@ -390,6 +390,31 @@ def wait_for_expiry(sb, timeout=15):
             return date
         time.sleep(1)
 
+def diagnose_billing_page(sb):
+    # 只输出结构和固定关键词，不记录账单文本、账号、URL 参数或页面源码。
+    info = js(sb, """
+        var body = document.body;
+        var text = body ? (body.innerText || '') : '';
+        var terms = ['Renew', 'Renewal', 'Expires', 'Expiry', 'Expiration',
+                     '续期', '续费', '到期', '过期', '加载中', 'Loading',
+                     'Just a moment', 'Access denied', 'Error', '错误'];
+        var lower = text.toLowerCase();
+        return {
+            lang: document.documentElement.lang || '',
+            ready: document.readyState,
+            bodyLength: text.length,
+            buttons: document.querySelectorAll('button, [role="button"]').length,
+            meta: document.querySelectorAll('[class*="st-meta"]').length,
+            iframes: document.querySelectorAll('iframe').length,
+            dateElements: document.querySelectorAll('time, [datetime]').length,
+            terms: terms.filter(function(term) { return lower.includes(term.toLowerCase()); })
+        };
+    """, None)
+    if isinstance(info, dict):
+        print(f"🔎 账单页诊断（不含页面内容）: {info}")
+    else:
+        print("⚠️ 无法读取账单页诊断信息")
+
 # 主流程
 def main():
     print("#" * 25)
@@ -607,6 +632,7 @@ def main():
                 )
             else:
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+                diagnose_billing_page(sb)
                 send_telegram_message(
                     format_notification(
                         "ℹ️ 无需续期",
